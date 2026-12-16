@@ -14,7 +14,12 @@ TARBALL_URL="https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags
 KVER="${CMPUNLOCKER_KVER:-$(uname -r)}"
 KRUNNING="$(uname -r)"
 BUILD_ONLY="${CMPUNLOCKER_BUILD_ONLY:-0}"
-KSRC="/lib/modules/${KVER}/build"
+KOUT="/lib/modules/${KVER}/build"
+if [[ -d "/lib/modules/${KVER}/source" ]]; then
+    KSRC="/lib/modules/${KVER}/source"
+else
+    KSRC="${KOUT}"
+fi
 INSTALL_MOD_DIR="/lib/modules/${KVER}/updates/cmpunlocker"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -43,7 +48,8 @@ fi
 [[ -n "${VERSION}" ]] || die "No driver version set (driver/VERSION empty and CMPUNLOCKER_DRIVER_VERSION unset)"
 version_supported "${VERSION}" || die "Unsupported driver version '${VERSION}' (supported: ${SUPPORTED_VERSIONS[*]})"
 [[ -d "${PATCH_DIR}" ]] || die "Missing patches directory: ${PATCH_DIR}"
-[[ -d "${KSRC}" ]] || die "Kernel headers not found at ${KSRC}. Install linux-headers-${KVER} (or kernel-devel)."
+[[ -d "${KOUT}" ]] || die "Kernel headers not found at ${KOUT}. Install linux-headers-${KVER} (or kernel-devel)."
+[[ -d "${KSRC}" ]] || die "Kernel sources not found at ${KSRC}. Install linux-headers-${KVER} (or kernel-devel)."
 command -v python3 &>/dev/null || die "python3 is required to apply the card memory profile"
 python3 -c "import yaml" 2>/dev/null || die "python3 PyYAML is required to read common/constants.yaml (apt install python3-yaml)"
 command -v sha256sum &>/dev/null || die "sha256sum is required"
@@ -267,7 +273,7 @@ if command -v ccache &>/dev/null; then
     CC_CMD="ccache gcc"
     info "ccache detected — compiler output will be cached for faster rebuilds"
 fi
-make -j"${JOBS}" modules SYSSRC="${KSRC}" CC="${CC_CMD}"
+make -j"${JOBS}" modules SYSSRC="${KSRC}" SYSOUT="${KOUT}" CC="${CC_CMD}"
 ok "Modules built"
 if [[ "${BUILD_ONLY}" == "1" ]]; then
     ok "Build-only requested (CMPUNLOCKER_BUILD_ONLY=1) — skipping install, depmod, initramfs"
