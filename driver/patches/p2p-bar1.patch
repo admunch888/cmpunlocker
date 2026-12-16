@@ -34,6 +34,60 @@ index 93999d4..fd8359d 100644
  NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_DBG_BREAKPOINT, 0);
  NV_DEFINE_REG_ENTRY_GLOBAL(__NV_TEGRA_GPU_PG_MASK, 0);
  NV_DEFINE_REG_ENTRY_GLOBAL(__NV_ENABLE_NONBLOCKING_OPEN, 1);
+diff --git a/kernel-open/nvidia/nv.c b/kernel-open/nvidia/nv.c
+index 6c2547a..46c2927 100644
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -1366,6 +1366,41 @@ nv_schedule_uvm_resume_p2p(NvU8 *pUuid)
+ #endif
+ }
+ 
++static void
++nv_cmp170hx_configure_bar1_p2p_pcie(nv_state_t *nv)
++{
++    nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
++    struct pci_dev *gpu = nvl->pci_dev;
++    u16 devctl = 0, devctl2 = 0;
++    u32 devcap2 = 0;
++
++    if ((gpu == NULL) ||
++        ((gpu->device != 0x20c2) && (gpu->device != 0x2082)))
++        return;
++
++    pcie_capability_clear_word(gpu, PCI_EXP_DEVCTL,
++                               PCI_EXP_DEVCTL_RELAX_EN | PCI_EXP_DEVCTL_NOSNOOP_EN);
++
++    if (!pcie_capability_read_dword(gpu, PCI_EXP_DEVCAP2, &devcap2) &&
++        !pcie_capability_read_word(gpu, PCI_EXP_DEVCTL2, &devctl2))
++    {
++        if ((devcap2 & 0x0002U) && ((devctl2 & PCI_EXP_DEVCTL2_COMP_TIMEOUT) == 0))
++        {
++            pcie_capability_clear_and_set_word(gpu, PCI_EXP_DEVCTL2,
++                                               PCI_EXP_DEVCTL2_COMP_TIMEOUT, 0x0006U);
++        }
++    }
++
++    (void)pcie_capability_read_word(gpu, PCI_EXP_DEVCTL, &devctl);
++    (void)pcie_capability_read_word(gpu, PCI_EXP_DEVCTL2, &devctl2);
++    NV_DEV_PRINTF(NV_DBG_INFO, nv,
++                  "CMP BAR1 P2P PCIe: DevCtl=0x%04x (RO=%u, NoSnoop=%u) DevCtl2=0x%04x\n",
++                  devctl,
++                  !!(devctl & PCI_EXP_DEVCTL_RELAX_EN),
++                  !!(devctl & PCI_EXP_DEVCTL_NOSNOOP_EN),
++                  devctl2);
++}
++
+ static void
+ nv_cmp170hx_retrain_gen2(nv_state_t *nv)
+ {
+@@ -1616,6 +1651,7 @@ int nv_start_device(nv_state_t *nv, nvidia_stack_t *sp)
+     }
+ 
+     nv_cmp170hx_retrain_gen2(nv);
++    nv_cmp170hx_configure_bar1_p2p_pcie(nv);
+ 
+     /* Generate and cache the UUID for future callers */
+     (void)rm_get_gpu_uuid_raw(sp, nv);
 diff --git a/src/nvidia/generated/g_kern_bus_nvoc.c b/src/nvidia/generated/g_kern_bus_nvoc.c
 index eae6d6b..69fe272 100644
 --- a/src/nvidia/generated/g_kern_bus_nvoc.c
@@ -83,11 +137,56 @@ index eae6d6b..69fe272 100644
      }
  
      // kbusCheckFlaSupportedAndInit -- halified (2 hals) body
+diff --git a/src/nvidia/generated/g_virt_mem_allocator_nvoc.c b/src/nvidia/generated/g_virt_mem_allocator_nvoc.c
+index f5ced59..bdd6e55 100644
+--- a/src/nvidia/generated/g_virt_mem_allocator_nvoc.c
++++ b/src/nvidia/generated/g_virt_mem_allocator_nvoc.c
+@@ -338,7 +338,7 @@ static void __nvoc_init_funcTable_VirtMemAllocator_1(VirtMemAllocator *pThis, Gp
+     // default
+     else
+     {
+-        pThis->__dmaAllocBar1P2PMapping__ = &dmaAllocBar1P2PMapping_395e98;
++        pThis->__dmaAllocBar1P2PMapping__ = &dmaAllocBar1P2PMapping_GH100;
+     }
+ 
+     // dmaFreeBar1P2PMapping -- halified (2 hals) body
+@@ -350,7 +350,7 @@ static void __nvoc_init_funcTable_VirtMemAllocator_1(VirtMemAllocator *pThis, Gp
+     // default
+     else
+     {
+-        pThis->__dmaFreeBar1P2PMapping__ = &dmaFreeBar1P2PMapping_d44104;
++        pThis->__dmaFreeBar1P2PMapping__ = &dmaFreeBar1P2PMapping_GH100;
+     }
+ 
+     // dmaIsDefaultGpuUncached -- halified (2 hals) body
 diff --git a/src/nvidia/src/kernel/gpu/bif/kernel_bif.c b/src/nvidia/src/kernel/gpu/bif/kernel_bif.c
-index 1ff7624..9c5c4f6 100644
+index 1ff7624..4bbfe8e 100644
 --- a/src/nvidia/src/kernel/gpu/bif/kernel_bif.c
 +++ b/src/nvidia/src/kernel/gpu/bif/kernel_bif.c
-@@ -1126,9 +1126,12 @@ _kbifInitRegistryOverrides
+@@ -826,7 +826,11 @@ kbifInitPcieDeviceControlStatus_IMPL
+     // the upstream root port is known to be broken with respect to this
+     // feature.
+     //
+-    if (!pCl->getProperty(pCl, PDB_PROP_CL_RELAXED_ORDERING_NOT_CAPABLE))
++    NvU32 cmpDevId = pGpu->idInfo.PCIDeviceID >> 16;
++    NvBool bCmpBar1P2P = ((cmpDevId == 0x20C2) || (cmpDevId == 0x2082)) &&
++                         (pKernelBif->pcieP2PType == NV_REG_STR_RM_PCIEP2P_TYPE_BAR1);
++
++    if (!bCmpBar1P2P && !pCl->getProperty(pCl, PDB_PROP_CL_RELAXED_ORDERING_NOT_CAPABLE))
+     {
+         kbifPcieConfigEnableRelaxedOrdering_HAL(pGpu, pKernelBif);
+     }
+@@ -844,7 +848,8 @@ kbifInitPcieDeviceControlStatus_IMPL
+         pCl->setProperty(pCl, PDB_PROP_CL_ROOTPORT_NEEDS_NOSNOOP_WAR, NV_TRUE);
+     }
+ 
+-    if (!pCl->getProperty(pCl, PDB_PROP_CL_NOSNOOP_NOT_CAPABLE) &&
++    if (!bCmpBar1P2P &&
++        !pCl->getProperty(pCl, PDB_PROP_CL_NOSNOOP_NOT_CAPABLE) &&
+         !pCl->getProperty(pCl, PDB_PROP_CL_ROOTPORT_NEEDS_NOSNOOP_WAR))
+     {
+         // Bug 393398 - Re-enable DEVICE_CONTROL_STATUS_ENABLE_NO_SNOOP
+@@ -1126,9 +1131,12 @@ _kbifInitRegistryOverrides
  )
  {
      NvU32 data32;
@@ -102,7 +201,7 @@ index 1ff7624..9c5c4f6 100644
      if (osReadRegistryDword(pGpu, NV_REG_STR_CL_FORCE_P2P, &data32) == NV_OK)
      {
          pKernelBif->p2pOverride = data32;
-@@ -1144,7 +1147,10 @@ _kbifInitRegistryOverrides
+@@ -1144,7 +1152,10 @@ _kbifInitRegistryOverrides
          pKernelBif->forceP2PType = data32;
      }
  
@@ -196,7 +295,7 @@ index 302759e..c731d7c 100644
  }
  
 diff --git a/src/nvidia/src/kernel/rmapi/nv_gpu_ops.c b/src/nvidia/src/kernel/rmapi/nv_gpu_ops.c
-index 2bba5b5..3de77d0 100644
+index 2bba5b5..086f3f9 100644
 --- a/src/nvidia/src/kernel/rmapi/nv_gpu_ops.c
 +++ b/src/nvidia/src/kernel/rmapi/nv_gpu_ops.c
 @@ -3967,7 +3967,8 @@ nvGpuOpsBuildExternalAllocPtes
@@ -287,16 +386,30 @@ index 2bba5b5..3de77d0 100644
      NvU32 peerId = 0;
      NvBool isSliSupported = NV_FALSE;
      NvBool isPeerSupported = NV_FALSE;
-@@ -4797,6 +4824,8 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
+@@ -4797,6 +4824,22 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                                                         &peerId);
              if (status != NV_OK)
                  goto freeGpaMemdesc;
 +
-+            bar1BusAddr = gpumgrGetGpuPhysFbAddr(pAdjustedMemDesc->pGpu);
++            if (isBar1P2PSupported)
++            {
++                NvU64 bar1DmaSize = 0;
++                if (kbusGetBar1P2PDmaInfo_HAL(pMappingGpu, pAdjustedMemDesc->pGpu,
++                                              GPU_GET_KERNEL_BUS(pAdjustedMemDesc->pGpu),
++                                              &bar1BusAddr, &bar1DmaSize) != NV_OK ||
++                    bar1BusAddr == NV_U64_MAX)
++                {
++                    bar1BusAddr = gpumgrGetGpuPhysFbAddr(pAdjustedMemDesc->pGpu);
++                }
++            }
++            else
++            {
++                bar1BusAddr = gpumgrGetGpuPhysFbAddr(pAdjustedMemDesc->pGpu);
++            }
          }
  
          //
-@@ -4885,14 +4914,15 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
+@@ -4885,14 +4928,15 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                                                  isPeerSupported,
                                                  isBar1P2PSupported,
                                                  peerId,
@@ -314,7 +427,7 @@ index 2bba5b5..3de77d0 100644
      }
  
  freeGpaMemdesc:
-@@ -11046,7 +11076,7 @@ NV_STATUS nvGpuOpsGetChannelResourcePtes(struct gpuAddressSpace *vaSpace,
+@@ -11046,7 +11090,7 @@ NV_STATUS nvGpuOpsGetChannelResourcePtes(struct gpuAddressSpace *vaSpace,
  
      status = nvGpuOpsBuildExternalAllocPtes(pVAS, vaSpace->device->session, pMappingGpu, pMemDesc, NULL,
                                              offset, size, NV_FALSE, NV_FALSE,
